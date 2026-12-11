@@ -278,9 +278,9 @@ def play_test_tone() -> str:
 app = FastAPI()
 imu = MPU6050Reader(sample_hz=100, feature_mode="magnitude")
 motion = MotionAudio(imu)
-speaker = SpeakerManager(speaker_mac=None, auto_start=False)  # started in __main__
 audio_cfg = AudioConfig()
 audio = AudioEngine(audio_cfg)
+speaker = SpeakerManager(speaker_mac=None, auto_start=False, audio=audio)  # started in __main__
 env_cfg = EnvelopeConfig()
 estimator = IntensityEstimator(env_cfg)
 control_cfg = ControlConfig()
@@ -385,8 +385,15 @@ Method to pair speaker in "Pair new speaker" menu
 """
 @app.post("/api/speaker/pair")
 def pair_speaker(choice: SpeakerChoice):
-    ok = speaker.pair(choice.mac)
-    speaker.set_speaker_mac(mac); save_mac(mac); speaker.connect()
+    try:
+        speaker.pair(choice.mac)       # raises on failure instead of returning an error
+        speaker.set_speaker_mac(choice.mac)
+    except ValueError as e:            # missing/malformed address
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:          # bluetoothctl missing, or pair/trust failed
+        raise HTTPException(500, str(e))
+    save_mac(speaker.status().mac)     # normalised (uppercase) address
+    speaker.connect()
     return speaker_state()   # page passes this to renderSpeaker()
 
 
