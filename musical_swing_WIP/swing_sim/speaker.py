@@ -165,7 +165,7 @@ class SpeakerManager:
         Scan for Bluetooth devices, with a user set timeout
         """
         if not self._check_available():
-            return False
+            raise RuntimeError("bluetoothctl not found, install BlueZ")
         # scan for bluetooth devices
 
         p = subprocess.run([self._bluetoothctl, "--timeout", str(timeout), "scan", "on"],
@@ -188,8 +188,10 @@ class SpeakerManager:
     def pair(self, mac:str) -> bool:
         """
         Runs Bluetooth pair and trust subprocess to pair Pi to ```mac``` and trust it
-        Returns False if error when running bluetoothctl
+        Raises ValueError for a malformed address, RuntimeError if
+        bluetoothctl is missing or pair/trust fails.
         """
+        mac = (mac or "").strip().upper()
         if not _MAC_RE.match(mac):
             raise ValueError(f"Not a Bluetooth MAC address: {mac!r}")
         if not self._check_available():
@@ -291,23 +293,28 @@ class SpeakerManager:
 
     def _discovered_devices(self, named_only: bool = True) -> list[str]:
         """
-        returns discovered devices as a list 
+        returns discovered devices as a list. 
+        named_only makes this method return only named Bluetooth devices, which is usually the case for commercial Bluetooth audio devices
         """
-        out = subprocess.run([self._bluetoothctl, "devices"], 
-                             capture_output=True, 
-                             text=True, 
-                             timeout=5).stdout
-        devices = self._parse_devices(out)
-        if named_only:  # unnamed devices show their MAC with dashes as the name
-            devices = [d for d in devices if d["name"] != d["mac"].replace(":", "-")]
-        return devices
+        if self._check_available():
+            out = subprocess.run([self._bluetoothctl, "devices"], 
+                                capture_output=True, 
+                                text=True, 
+                                timeout=5).stdout
+            devices = self._parse_devices(out)
+            if named_only:  # unnamed devices show their MAC with dashes as the name
+                devices = [d for d in devices if d["name"] != d["mac"].replace(":", "-")]
+            return devices
+        return []
 
     def _set_audio_mute(self, mute: bool) -> None:
         if self.audio is not None:
             self.audio.set_fault_mute("speaker", mute)
 
     def _restart_audio(self) -> None:
-        if self.audio is None:
+        # Only restart a stream that was already playing -- a reconnect
+        # shouldn't switch on audio nobody has enabled yet.
+        if self.audio is None or not self.audio.status.running:
             return
         try:
             self.audio.stop()
