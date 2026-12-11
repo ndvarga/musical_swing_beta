@@ -14,9 +14,8 @@ it's reconnected on the next start too.
 """
 
 # TODO: master_cap (front and backend), calibration (front and backend), 
-# gain sliders for individual layers, upload for audio files, audio selector, 
-# "timeline" for audio where you can select at what point the layers turn on (Peak of envelope?),
-# multispeaker connection?, logging for our data collection
+# gain sliders for individual layers, upload for audio files, audio selector.
+# Other big TODO: multispeaker connection, visitor-facing UI (?) and presets for layers/volume
 
 
 import subprocess
@@ -57,6 +56,7 @@ except (ImportError, OSError) as e:  # OSError: PortAudio library missing
     _SD_ERROR = str(e)
 
 STALE_S = 0.5  # a sample older than this counts as "sensor lost"
+CHATTER_HOLD_S = 3.0  # chatter must stay gone this long before the chatter mute releases
 
 
 SPEAKER_FILE = Path(__file__).with_name("test_server_speaker.json")
@@ -99,7 +99,7 @@ def _resonate(x, freqs, bw, sr):
     r = np.exp(-np.pi * bw / sr)
     b = 2 * r * np.cos(2 * np.pi * freqs / sr)
     c = -r * r
-    a = 1 - b - c  # unity gain at DC keeps the cascade's level sane
+    a = 1 - b - c 
     y = np.zeros_like(x)
     y1 = y2 = 0.0
     for n in range(len(x)):
@@ -479,6 +479,7 @@ class ToneSettings(BaseModel):
     enabled: Optional[bool] = None
     full_dps: Optional[float] = None
 
+
 """
 Layer mode related classes and API defs
 """
@@ -495,6 +496,7 @@ class LayerRunner:
         self.gains = (0.0, 0.0, 0.0)
         self._stop = threading.Event()
         self._thread = None
+        self._chatter_clear_s = 0.0  # time since chatter_flag was last true
 
     @property
     def running(self) -> bool:
@@ -505,6 +507,9 @@ class LayerRunner:
             return
         self.controller.reset()
         self.estimator.state.envelope = 0.0
+        # chatter hysteresis
+        self._chatter_clear_s = 0.0
+        self.audio.set_fault_mute("chatter", False)
         self.audio.start()
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="layer-step", daemon=True)
@@ -538,10 +543,18 @@ class LayerRunner:
         state = self.estimator.update(raw_feature, dt)
         ctrl_out = self.controller.update(state.x_norm, dt)
         log_step(state=state, ctrl_out=ctrl_out, gyro_y=float(sample.gyro_xyz[1]))
-        #what should it do if it chatters
+        # Chatter mute with its own hysteresis: mute as soon as chatter is
+        # flagged, release once it has stayed clear for
+        # CHATTER_HOLD_S. Gains keep updating
+        # while muted (the callback outputs silence) so unmuting fades toward
+        # current targets, not stale ones.
         if ctrl_out.chatter_flag:
+            self._chatter_clear_s = 0.0
             self.audio.set_fault_mute("chatter", True)
-            return
+        else:
+            self._chatter_clear_s += dt
+            if self._chatter_clear_s >= CHATTER_HOLD_S:
+                self.audio.set_fault_mute("chatter", False)
         self.gains = ctrl_out.gains
         self.audio.set_master_cap(ctrl_out.master_cap)
         self.audio.set_gains(self.gains)
@@ -784,6 +797,19 @@ def get_library_file(name: str):
         raise HTTPException(404, f"No such library file: {name}")
     return FileResponse(path)
 
+# master volume related methods
+class MasterCap(BaseModel):
+    master_cap: float
+
+@app.get("/api/master_cap")
+def get_master_cap():
+    return {"master_cap": control_cfg.master_cap}
+
+@app.post("/api/master_cap")
+def set_master_cap(new_cap: MasterCap):
+    # front end, change master volume
+    control_cfg.master_cap = min(max(new_cap.master_cap, 0), 1)
+    return get_master_cap()
 
 @app.post("/api/debug/tone")
 def set_debug_tone(s: ToneSettings):
