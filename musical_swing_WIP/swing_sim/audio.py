@@ -122,6 +122,7 @@ class AudioEngine:
         self._target_gains = np.zeros(3, dtype=float)
         self._current_gains = np.zeros(3, dtype=float)  # audio-thread-only, no lock needed
         self._master_cap = 0.35
+        self._current_master = self._master_cap  # audio-thread-only, smoothed toward _master_cap
 
         self._stream: Optional["sd.OutputStream"] = None
         self.load_issues: List[str] = []
@@ -316,6 +317,9 @@ class AudioEngine:
             # Mute is immediate, but unmuting fades in from zero via the
             # gain smoothing below instead of jumping back to the old gains.
             self._current_gains[:] = 0.0
+            # Nobody hears a master change while muted, so jump straight
+            # to it -- the gain fade-in on unmute is the only ramp needed.
+            self._current_master = master
             outdata[:] = np.zeros((frames, 1), dtype=np.float32)
             return
 
@@ -334,6 +338,14 @@ class AudioEngine:
             # engine kept phase continuous even while a layer was silent).
             layer.position = (layer.position + frames) % max(len(layer.data), 1)
 
-        y *= master
+        # Smooth master_cap like the gains, but ramp it sample-by-sample
+        # across the block: a per-block step in overall volume would be
+        # audible as zipper noise when the cap is being dragged on a slider.
+        m_tau = max(self.cfg.master_smoothing_tau_s, 1e-4)
+        m_alpha = 1.0 - math.exp(-(frames / self.cfg.sample_rate) / m_tau)
+        m_start = self._current_master
+        m_end = m_start + m_alpha * (master - m_start)
+        self._current_master = m_end
+        y *= np.linspace(m_start, m_end, frames, endpoint=False)
         y = np.clip(y, -0.95, 0.95)
         outdata[:] = y.reshape(-1, 1).astype(np.float32)

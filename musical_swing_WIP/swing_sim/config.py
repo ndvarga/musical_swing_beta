@@ -62,6 +62,9 @@ class AudioConfig:
 
     # Audio fade smoothing inside audio engine (seconds)
     gain_smoothing_tau_s: float = 0.08
+    # Master volume (master_cap) changes glide with this time constant, so a
+    # volume change mid-session ramps instead of jumping (~3*tau to settle)
+    master_smoothing_tau_s: float = 0.25
 
     library_dir: str = "layers" # folder with layer files
 
