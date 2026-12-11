@@ -13,7 +13,7 @@ it's reconnected on the next start too.
     python test_server.py --speaker XX:XX:XX:XX:XX:XX
 """
 
-# TODO: master_cap (front and backend), calibration (front and backend), 
+# TODO: master_cap (frontend), calibration (front and backend), 
 # gain sliders for individual layers, upload for audio files, audio selector.
 # Other big TODO: multispeaker connection, visitor-facing UI (?) and presets for layers/volume
 
