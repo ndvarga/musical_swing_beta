@@ -43,7 +43,11 @@ from swing_sim.imu_hw import MPU6050Reader
 from swing_sim.speaker import SpeakerManager
 from swing_sim.audio import AudioEngine, AudioConfig, AudioStatus, load_library_file
 from swing_sim.control import IntensityEstimator, Controller, EnvelopeConfig, ControlConfig
+<<<<<<< HEAD
 from swing_sim.calibration import CalibrationManager, CalibrationResult
+=======
+from swing_sim import precalibration
+>>>>>>> 2c1ab1bd3656d672ddedbb3d5167c7792069a22c
 from swing_sim.logging_utils import DataLogger
 from swing_sim.config import AppConfig, project_path
 
@@ -283,6 +287,10 @@ audio_cfg = AudioConfig()
 audio = AudioEngine(audio_cfg)
 env_cfg = EnvelopeConfig()
 estimator = IntensityEstimator(env_cfg)
+# Last saved calibration (calibration.json), or the defaults if there's
+# none yet. Replaced by the rest/swing calibration endpoints.
+cal = precalibration.load() or precalibration.SavedCalibration()
+precalibration.apply(cal, imu, estimator)
 control_cfg = ControlConfig()
 controller = Controller(control_cfg)
 logger = DataLogger()
@@ -458,22 +466,47 @@ def get_range():
     return range_state()
 
 
+def _run_range_cal(what: str, calibrate, s: Optional[CalibrateSettings]) -> dict:
+    """
+    Shared by the rest and swing buttons. `calibrate` is
+    precalibration.calibrate_rest or calibrate_swing. On failure nothing
+    changes (the old calibration stays in effect and on disk).
+    """
+    global cal
+    seconds = min(CAL_MAX_S, max(CAL_MIN_S, (s or CalibrateSettings()).seconds))
+    if not _range_cal_lock.acquire(blocking=False):
+        raise HTTPException(409, "A calibration is already running")
+    try:
+        try:
+            new = calibrate(imu, seconds, cal)  # blocks for `seconds`
+        except ValueError as e:                 # no data, or the reading doesn't make sense
+            raise HTTPException(400, str(e))
+        precalibration.apply(new, imu, estimator)
+        cal = new
+        try:
+            precalibration.save(new)
+            saved = "saved"
+        except OSError as e:                    # still applied, but say it won't survive a restart
+            saved = f"NOT saved ({e}); it will be lost on restart"
+    finally:
+        _range_cal_lock.release()
+    return {**range_state(), "message": f"{what} calibrated over {seconds:.1f} s and {saved}"}
+
+
 @app.post("/api/imu/calibrate-rest")
 def calibrate_rest(s: Optional[CalibrateSettings] = None):
     """
     Swing hanging still. First half of `seconds`: gyro bias (zero offset);
-    second half: floor = 95th percentile of what's left (noise + wobble).
-    Bias goes first because it changes the resting magnitude.
+    second half: floor (precalibration.FLOOR_PERCENTILE of what's left).
+    Bias goes first because the floor is measured on bias-corrected data.
     """
-    # TODO: Implement
-    raise HTTPException(500, "calibrate rest not implemented")
+    return _run_range_cal("Rest", precalibration.calibrate_rest, s)
 
 
 @app.post("/api/imu/calibrate-swing")
 def calibrate_swing(s: Optional[CalibrateSettings] = None):
-    """Someone swinging hard: max_val = 95th percentile of the raw feature over `seconds`."""
-    # TODO: implement from CalibrationManager
-    raise HTTPException(500, "calibrate swing not implemented")
+    """Someone swinging hard: max_val (precalibration.MAX_PERCENTILE of the swing data)."""
+    return _run_range_cal("Swing", precalibration.calibrate_swing, s)
 
 class ToneSettings(BaseModel):
     enabled: Optional[bool] = None
@@ -532,7 +565,6 @@ class LayerRunner:
             self.step(dt)
 
     def step(self, dt: float):
-        # TODO: calibration manager update
         sample = self.imu.get_latest()
         if sample is None or self.imu.seconds_since_last_sample() > STALE_S:
             self.audio.set_fault_mute("imu", True)
@@ -936,7 +968,7 @@ if __name__ == "__main__":
         save_mac(speaker.status().mac)
     load_timeline()
     speaker.start()
-    imu.start()  # gyro bias starts at zero; calibrate from the page's button
+    imu.start()  # bias/floor/max come from calibration.json (loaded above); recalibrate from the page
     print(f"\n  Speaker: {speaker.status().mac or 'none chosen yet (pick one on the page)'}")
     print(f"  Open on your phone (same Wi-Fi): http://{lan_ip()}:{args.port}\n")
     try:

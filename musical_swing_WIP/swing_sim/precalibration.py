@@ -24,6 +24,8 @@ Units: everything is rad/s, the same units as raw_feature_from().
 from __future__ import annotations
 
 import json
+import math
+import os
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -44,10 +46,11 @@ if TYPE_CHECKING:  # type hints only; avoids import side effects at runtime
 FLOOR_PERCENTILE = 99
 
 # Max: lower percentile, because the smoothed envelope never reaches the
-# raw peaks of a swing; a lower max makes the top of the 0..1 range
-# reachable. Lower it further (e.g. 80) if x_norm still tops out well
-# below 1.0 on a hard swing.
-MAX_PERCENTILE = 90
+# raw peaks of a swing (it settles around ~86% of peak for a steady
+# swing, which is about the 65th percentile of the raw data). Lower it
+# (e.g. 55) if x_norm still tops out well below 1.0 on a hard swing;
+# raise it if gentle swings already hit 1.0.
+MAX_PERCENTILE = 65
 
 # A sample older than this counts as "sensor lost" (same as test_server.py).
 STALE_S = 0.5
@@ -144,6 +147,7 @@ def calibrate_rest(imu: "MPU6050Reader", seconds: float,
                 "or recalibrate swinging afterwards")
     except ValueError:
         _set_bias(imu, old_bias)
+        imu.message = "IMU bias restored (rest calibration failed)"
         raise
     return replace(current, floor=floor, bias=_get_bias(imu), calibrated_at=_now())
 
@@ -169,14 +173,31 @@ def apply(cal: SavedCalibration, imu: "MPU6050Reader", estimator: "IntensityEsti
 
 
 def save(cal: SavedCalibration, path: Path = CAL_FILE) -> None:
-    Path(path).write_text(json.dumps(asdict(cal), indent=2))
+    """
+    Writes the calibration so a power cut can't leave a half-written
+    file: the JSON goes to a temporary file first, is forced onto the SD
+    card (fsync), and only then renamed over the real file. A rename is
+    all-or-nothing, so the file on disk is always either the old
+    calibration or the new one. Raises OSError if it can't be written.
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(asdict(cal), f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def load(path: Path = CAL_FILE) -> Optional[SavedCalibration]:
-    """The saved calibration, or None if there isn't one (never calibrated) or it's unreadable."""
+    """
+    The saved calibration, or None if there isn't one (never calibrated)
+    or it fails the checks below, in which case the caller falls back to
+    the defaults rather than running on bad numbers.
+    """
     try:
-        d = json.loads(Path(path).read_text())
-        return SavedCalibration(
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        cal = SavedCalibration(
             floor=float(d["floor"]),
             max_val=float(d["max_val"]),
             bias=tuple(float(b) for b in d["bias"]),
@@ -184,6 +205,14 @@ def load(path: Path = CAL_FILE) -> Optional[SavedCalibration]:
         )
     except (OSError, ValueError, KeyError, TypeError):
         return None
+    # Reject values that would break the IMU or the estimator: a bias
+    # without exactly 3 axes crashes get_latest(); NaN/inf poisons every
+    # reading; floor >= max_val makes the 0..1 scale meaningless.
+    values = (cal.floor, cal.max_val, *cal.bias)
+    if (len(cal.bias) != 3 or not all(math.isfinite(v) for v in values)
+            or cal.floor < 0 or cal.floor >= cal.max_val):
+        return None
+    return cal
 
 
 # ---------------------------
