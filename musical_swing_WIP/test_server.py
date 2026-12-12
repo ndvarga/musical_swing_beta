@@ -37,12 +37,13 @@ from typing import List, Optional
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from swing_sim.imu_hw import MPU6050Reader
 from swing_sim.speaker import SpeakerManager
 from swing_sim.audio import AudioEngine, AudioConfig, AudioStatus, load_library_file
 from swing_sim.control import IntensityEstimator, Controller, EnvelopeConfig, ControlConfig
+from swing_sim.timeline import LayerTimeline, MAX_LAYERS, MIN_GAP, MAX_START
 from swing_sim import precalibration
 from swing_sim.logging_utils import DataLogger
 from swing_sim.config import AppConfig, project_path
@@ -657,22 +658,16 @@ def layer_audio_state() -> dict:
 
 
 """
-Audio page (/audio): a library of uploaded clips, and one timeline holding
-up to 3 layers (the engine's 3 slots). Each layer comes in at its own start
-point on the swing intensity (0..1). The engine needs slot 1 lowest, so the
-layers are sorted by start into slots 1..3, and starts are kept MIN_GAP
-apart: each layer fades in between its start and the next layer's start
-(swing_sim/control.py). Unused slots sit at 100%, so the topmost layer fades
-in all the way to full swing. Saved to test_server_timeline.json and
-restored on the next start.
+Audio page (/audio): a library of uploaded clips, and the layer timeline
+(swing_sim/timeline.py: up to 3 layers, each coming in at its own start on
+the swing intensity). Saved to test_server_timeline.json and restored on
+the next start. These are the web routes around it.
 """
 AUDIO_HTML = INDEX_HTML.with_name("audio.html")
 TIMELINE_FILE = Path(__file__).with_name("test_server_timeline.json")
 AUDIO_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".aif", ".aiff"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-MAX_LAYERS = 3
-MIN_GAP = 0.05    # smallest gap between starts (the Controller's default hysteresis)
-MAX_START = 0.95  # leaves the topmost layer some room to fade in
+timeline = LayerTimeline(audio, control_cfg, TIMELINE_FILE)
 
 
 @app.get("/audio")
@@ -680,80 +675,16 @@ def audio_page():
     return FileResponse(AUDIO_HTML)
 
 
-def get_thresholds() -> List[float]:
-    return [control_cfg.T1, control_cfg.T2, control_cfg.T3]
-
-
-def normalize_starts(starts: List[float]) -> List[float]:
-    """Sorted starts, pushed apart to MIN_GAP and capped at MAX_START (same rule as the page)."""
-    s = sorted(min(MAX_START, max(0.0, float(t))) for t in starts)
-    for i in range(1, len(s)):
-        s[i] = max(s[i], s[i - 1] + MIN_GAP)
-    for i in reversed(range(len(s))):
-        s[i] = min(s[i], MAX_START if i == len(s) - 1 else s[i + 1] - MIN_GAP)
-    return [round(t, 3) for t in s]
-
-
-def timeline_layers() -> List[dict]:
-    """[{file, start}] for the slots in use, lowest start first."""
-    return [{"file": f, "start": round(t, 3)}
-            for f, t in zip(audio.current_assignments(), get_thresholds()) if f]
-
-
 def timeline_state() -> dict:
     files = [f for f in audio.library_files() if Path(f).suffix.lower() in AUDIO_EXTS]
-    return {"files": files, "layers": timeline_layers(),
+    return {"files": files, "layers": timeline.layers(),
             "max_layers": MAX_LAYERS, "min_gap": MIN_GAP, "max_start": MAX_START}
-
-
-def apply_timeline(layers: List[dict]) -> None:
-    """
-    Puts [{file, start}] (any order, at most MAX_LAYERS) on the engine:
-    sorted by start into slots 1..3, empty slots cleared and parked at 100%.
-    Only reloads a slot whose file changed. Raises like assign_layer does.
-    """
-    layers = sorted(layers, key=lambda l: l["start"])
-    starts = normalize_starts([l["start"] for l in layers])
-    current = audio.current_assignments()
-    for i in range(MAX_LAYERS):
-        f = layers[i]["file"] if i < len(layers) else None
-        if f != current[i]:
-            audio.assign_layer(i, f)
-    control_cfg.T1, control_cfg.T2, control_cfg.T3 = starts + [1.0] * (MAX_LAYERS - len(starts))
-
-
-def save_timeline() -> None:
-    TIMELINE_FILE.write_text(json.dumps({"layers": timeline_layers()}))
-
-
-def load_timeline() -> None:
-    """Restores the saved timeline (or tidies the default one); unloadable files are skipped."""
-    try:
-        saved = json.loads(TIMELINE_FILE.read_text())
-    except (OSError, ValueError):
-        saved = {}
-    if "layers" in saved:
-        layers = saved["layers"]
-    elif "files" in saved:  # older format: {files: [3], thresholds: [3]}
-        layers = [{"file": f, "start": t} for f, t in zip(saved["files"], saved.get("thresholds", [])) if f]
-    else:
-        layers = timeline_layers()
-    ok = []
-    for l in layers[:MAX_LAYERS]:
-        try:
-            audio._resolve_library_file(l["file"])
-            ok.append({"file": l["file"], "start": float(l["start"])})
-        except Exception as e:
-            print(f"Timeline: skipped {l}: {e}")
-    try:
-        apply_timeline(ok)
-    except Exception as e:
-        print(f"Timeline: couldn't restore: {e}")
 
 
 class TimelineLayer(BaseModel):
     file: str
     start: float
+    cap: float = 1.0
 
 
 class TimelineSettings(BaseModel):
@@ -772,16 +703,14 @@ def set_timeline(s: TimelineSettings):
     order. Adding, removing and dragging layers all go through here.
     Applies immediately, even while the layers are playing.
     """
-    if len(s.layers) > MAX_LAYERS:
-        raise HTTPException(400, f"The timeline holds at most {MAX_LAYERS} layers")
     try:
-        apply_timeline([l.model_dump() for l in s.layers])
+        timeline.apply([l.model_dump() for l in s.layers])
     except (ValueError, FileNotFoundError) as e:
         raise HTTPException(400, str(e))
     except (RuntimeError, OSError) as e:
         raise HTTPException(500, f"Couldn't load a layer: {e}")
     finally:
-        save_timeline()  # whatever got applied, even if one file failed
+        timeline.save()  # whatever got applied, even if one file failed
     return timeline_state()
 
 
@@ -835,9 +764,14 @@ def get_library_file(name: str):
         raise HTTPException(404, f"No such library file: {name}")
     return FileResponse(path)
 
-# master volume related methods
+# volume related methods
 class MasterCap(BaseModel):
     master_cap: float
+
+
+class LayerCap(BaseModel):
+    layer_cap: float
+    layer_idx: int = Field(ge=0, le=2)
 
 @app.get("/api/master_cap")
 def get_master_cap():
@@ -848,6 +782,16 @@ def set_master_cap(new_cap: MasterCap):
     # front end, change master volume
     control_cfg.master_cap = min(max(new_cap.master_cap, 0), 1)
     return get_master_cap()
+
+@app.get("/api/layer_cap")
+def get_layer_caps():
+    return {"layer_caps": audio.get_layer_caps()}
+
+@app.post("/api/layer_cap")
+def set_layer_cap(new_cap: LayerCap):
+    audio.set_layer_cap(new_cap.layer_idx, new_cap.layer_cap)
+    timeline.save()
+    return get_layer_caps()
 
 @app.post("/api/debug/tone")
 def set_debug_tone(s: ToneSettings):
@@ -972,7 +916,7 @@ if __name__ == "__main__":
     speaker.set_speaker_mac(mac)
     if args.speaker:
         save_mac(speaker.status().mac)
-    load_timeline()
+    timeline.load()
     speaker.start()
     imu.start()  # bias/floor/max come from calibration.json (loaded above); recalibrate from the page
     print(f"\n  Speaker: {speaker.status().mac or 'none chosen yet (pick one on the page)'}")

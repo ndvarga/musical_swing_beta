@@ -122,6 +122,7 @@ class AudioEngine:
         self._target_gains = np.zeros(3, dtype=float)
         self._current_gains = np.zeros(3, dtype=float)  # audio-thread-only, no lock needed
         self._master_cap = 0.35
+        self._layer_caps = np.ones(3, dtype=float)
         self._current_master = self._master_cap  # audio-thread-only, smoothed toward _master_cap
 
         self._stream: Optional["sd.OutputStream"] = None
@@ -170,7 +171,7 @@ class AudioEngine:
         self._status_message = message
         self.status = AudioStatus(running=running, message=" | ".join([message] + self.load_issues))
 
-    def _resolve_library_file(self, filename: str) -> Path:
+    def resolve_library_file(self, filename: str) -> Path:
         if Path(filename).name != filename:
             raise ValueError(f"Library filename must not include a folder: {filename!r}")
         d = self.library_path()
@@ -216,7 +217,7 @@ class AudioEngine:
         if not filename:
             new_layer = LibraryLayer(filename=None)
         else:
-            path = self._resolve_library_file(filename)
+            path = self.resolve_library_file(filename)
             data = load_library_file(str(path), self.cfg.sample_rate)
             new_layer = LibraryLayer(filename=filename, data=data)
 
@@ -225,6 +226,7 @@ class AudioEngine:
 
         self.cfg.layer_files[layer_idx] = filename
 
+    # Returns a list of the currently assigned layers' filenames
     def current_assignments(self) -> List[Optional[str]]:
         with self._lock:
             return [layer.filename for layer in self._layers]
@@ -236,6 +238,19 @@ class AudioEngine:
     def set_master_cap(self, cap: float) -> None:
         with self._lock:
             self._master_cap = float(cap)
+
+    def set_layer_cap(self, layer_idx:int, cap:float) -> None:
+        layer_cap = min(max(cap, 0), 1)
+        with self._lock:
+            self._layer_caps[layer_idx] = layer_cap
+
+    def get_layer_cap(self, layer_idx:int) -> float:
+        with self._lock:
+            return self._layer_caps[layer_idx]
+
+    def get_layer_caps(self) -> list[float]:
+        with self._lock:
+            return self._layer_caps.tolist()
 
     def set_safe_mute(self, mute: bool) -> None:
         """The user's own mute (UI checkbox / keeper app)."""
@@ -304,7 +319,7 @@ class AudioEngine:
     def _callback(self, outdata, frames, time_info, status) -> None:
         with self._lock:
             muted = self.cfg.safe_mute or bool(self._fault_mutes)
-            target = self._target_gains.copy()
+            target = self._target_gains.copy() * self._layer_caps
             master = float(self._master_cap)
             # Snapshot the layer *references* -- if assign_layer() swaps
             # self._layers[i] mid-callback from another thread, this

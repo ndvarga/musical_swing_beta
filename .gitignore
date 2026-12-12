@@ -3,3 +3,9 @@ __pycache__
 # per-device calibration written by test_server.py
 calibration.json
 calibration.json.tmp
+# speaker MAC addresses, per-device
+*speaker.json
+*speaker.json.tmp
+# layer timeline, per-device
+*timeline.json
+*timeline.json.tmp

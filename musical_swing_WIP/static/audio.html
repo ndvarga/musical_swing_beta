@@ -40,13 +40,16 @@
             pointer-events: none; display: none; z-index: 3; }
 
   #layer-list { list-style: none; margin: 12px 0 0; padding: 0; }
-  #layer-list li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #333; font-size: .9rem; }
+  #layer-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #333; font-size: .9rem; }
   #layer-list .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
   #layer-list .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   #layer-list .name small { display: block; color: #888; font-variant-numeric: tabular-nums; }
   #layer-list .meter { width: 70px; height: 8px; background: #222; border-radius: 4px; overflow: hidden; flex: none; }
   #layer-list .meter div { height: 100%; width: 0; transition: width .05s linear; }
   #layer-list button { padding: 6px 10px; font-size: .85rem; }
+  #layer-list .vol { flex: 0 0 100%; display: flex; align-items: center; gap: 8px; color: #aaa; font-size: .8rem; }
+  #layer-list .vol input { flex: 1; min-width: 0; }
+  #layer-list .vol b { width: 4.5em; text-align: right; font-weight: normal; font-variant-numeric: tabular-nums; }
 
   /* Library */
   #lib-list { list-style: none; margin: 10px 0 0; padding: 0; }
@@ -85,14 +88,14 @@ layer. On a computer you can also drag a file onto the timeline.</div>
 
 <script>
 // Endpoints (test_server.py):
-//   GET  /api/timeline -> {files, layers: [{file, start}] (lowest start first, = engine slots 1..3),
+//   GET  /api/timeline -> {files, layers: [{file, start, cap}] (lowest start first, = engine slots 1..3),
 //                          max_layers, min_gap, max_start}
-//   POST /api/timeline {layers: [{file, start}]}  replaces the whole timeline; same reply
+//   POST /api/timeline {layers: [{file, start, cap}]}  replaces the whole timeline; same reply
 //   POST /api/library (multipart "file"), GET /api/library/{name}
 //   POST /api/layers/audio {enabled}; WebSocket "layers" = {enabled, gains: [slot 1..3], x_norm}
 const COLORS = ["#6c6", "#e9a23b", "#8ab4f8"];
 let files = [], MAX = 3, GAP = 0.05, MAX_START = 0.95;
-// Local layers: {key, file, start, color}. key/color stick to a layer while it's dragged
+// Local layers: {key, file, start, cap, color}. cap = 0..1 volume. key/color stick to a layer while it's dragged
 // past others, even though the server re-sorts layers into slots by start.
 let layers = [], nextKey = 1, dragKey = null, saving = false;
 let liveGains = [0, 0, 0], layersEnabled = false;
@@ -126,7 +129,8 @@ function adopt(j) {
     const prev = old.find(o => o.file === l.file && !o.taken && Math.abs(o.start - l.start) < 0.06) ||
                  old.find(o => o.file === l.file && !o.taken);
     if (prev) prev.taken = true;
-    return {key: prev ? prev.key : nextKey++, file: l.file, start: l.start, color: prev ? prev.color : null};
+    return {key: prev ? prev.key : nextKey++, file: l.file, start: l.start, cap: l.cap ?? 1,
+            color: prev ? prev.color : null};
   });
   layers.forEach(l => { if (!l.color) l.color = COLORS.find(c => !layers.some(o => o.color === c)); });
   render();
@@ -135,7 +139,7 @@ function adopt(j) {
 async function save(msg) {
   saving = true;
   try {
-    adopt(await api("/api/timeline", {layers: sorted().map(l => ({file: l.file, start: l.start}))}));
+    adopt(await api("/api/timeline", {layers: sorted().map(l => ({file: l.file, start: l.start, cap: l.cap}))}));
     say(tlMsg, msg || "Saved.", "ok");
   } catch (e) {
     say(tlMsg, e.message, "bad");
@@ -194,6 +198,7 @@ function renderLayerList() {
     const sub = document.createElement("small");
     sub.textContent = `starts at ${pct(l.start)} · full by ${pct(end)}`;
     name.appendChild(sub);
+    li.appendChild(volSlider(l));  // own full-width row under the name/meter/Remove row
     li.querySelector("button").onclick = () => {
       layers = layers.filter(o => o.key !== l.key);
       renderTimeline(); save(`Removed ${l.file}.`);
@@ -247,7 +252,7 @@ function addLayer(file, start) {
     for (let i = 1; i < pts.length; i++) if (pts[i] - pts[i - 1] > pts[best + 1] - pts[best]) best = i - 1;
     start = (pts[best] + pts[best + 1]) / 2;
   }
-  layers.push({key: nextKey++, file, start, color: COLORS.find(c => !layers.some(o => o.color === c))});
+  layers.push({key: nextKey++, file, start, cap: 1, color: COLORS.find(c => !layers.some(o => o.color === c))});
   normalize(); renderTimeline();
   say(tlMsg, `Loading ${file}…`);
   save(`Added ${file}.`);
@@ -382,5 +387,39 @@ cap.onchange = () => { clearTimeout(capTimer); sendCap(); };
 
 api("/api/master_cap").then(j => { cap.value = Math.round(j.master_cap * 100); showCap(j.master_cap); })
   .catch(e => say(tlMsg, "Master volume: " + e.message, "bad"));
+
+// Per-layer volume: each layer's cap (0..1) travels with it in the timeline, so it follows
+// the file when layers are dragged past each other, and is saved with the timeline.
+// The slider is in dB (-40..0) because loudness isn't heard linearly; the bottom means off.
+// While dragging, it updates the playing engine slot directly (slot = position by start):
+//   POST /api/layer_cap {layer_idx, layer_cap}  (also saves the timeline on the Pi)
+const DB_MIN = -40;
+const capTimers = new Map();  // layer key -> throttle timer
+const capToDb = c => c <= 0 ? DB_MIN : Math.max(DB_MIN, Math.round(20 * Math.log10(c)));
+const dbToCap = d => d <= DB_MIN ? 0 : 10 ** (d / 20);
+const dbText = d => d <= DB_MIN ? "off" : (d === 0 ? "0 dB" : `${d} dB`);
+
+function volSlider(l) {
+  const label = document.createElement("label");
+  label.className = "vol";
+  label.innerHTML = `Volume <input type="range" min="${DB_MIN}" max="0" step="1"><b></b>`;
+  const input = label.querySelector("input"), n = label.querySelector("b");
+  input.value = capToDb(l.cap);
+  n.textContent = dbText(Number(input.value));
+  const send = async () => {
+    l.cap = dbToCap(Number(input.value));
+    const slot = sorted().findIndex(o => o.key === l.key);
+    if (slot < 0 || saving) return;  // removed, or a timeline save (which carries the cap) is in flight
+    try { await api("/api/layer_cap", {layer_idx: slot, layer_cap: l.cap}); }
+    catch (e) { say(tlMsg, `${l.file} volume: ` + e.message, "bad"); }
+  };
+  input.oninput = () => {
+    n.textContent = dbText(Number(input.value));
+    clearTimeout(capTimers.get(l.key));  // send while dragging (throttled), so you hear it change
+    capTimers.set(l.key, setTimeout(send, 80));
+  };
+  input.onchange = () => { clearTimeout(capTimers.get(l.key)); send(); };
+  return label;
+}
 </script>
 </body></html>
