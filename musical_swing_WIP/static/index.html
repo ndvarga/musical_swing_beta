@@ -20,14 +20,13 @@
   <tr><td>Gyro (°/s)</td><td id="g0">-</td><td id="g1">-</td><td id="g2">-</td></tr>
 </table>
 <div class="btns" style="max-width:420px">
-  <button id="cal-btn" class="cal" title="Zero offset only (max 10 s)">Calibrate gyro</button>
   <button id="cal-rest" class="cal" title="Zero offset + floor: swing hanging still">Calibrate rest</button>
   <button id="cal-swing" class="cal" title="Max: someone swinging hard">Calibrate swinging</button>
 </div>
 <div id="cal-msg" style="color:#aaa;font-size:.9rem;margin-top:8px;max-width:420px">Rest: swing hanging still. Swinging: someone swinging hard.</div>
 <div id="cal-range" style="color:#888;font-size:.85rem;margin-top:4px;max-width:420px"></div>
-<label style="display:block;margin-top:10px;max-width:420px">Calibration time <b id="cal-s-n">2.0</b> s
-  <input id="cal-s" type="range" min="0.5" max="30" step="0.5" value="2" style="width:100%"></label>
+<label style="display:block;margin-top:10px;max-width:420px">Calibration time <b id="cal-s-n">6.0</b> s
+  <input id="cal-s" type="range" min="4" max="30" step="0.5" value="6" style="width:100%"></label>
 
 <h1 style="margin-top:32px">Motion audio</h1>
 <div style="color:#aaa;font-size:.9rem;max-width:420px;margin-top:8px">Plays the three library layers; movement drives each layer's volume.</div>
@@ -118,8 +117,8 @@ Pair a new speaker once on the Pi: <code>bluetoothctl</code> &rarr; <code>scan o
   <div id="mo-msg" class="bad" style="font-size:.9rem;margin-top:6px"></div>
 </details>
 <script>
-// Calibration. Gyro: zero offset. Rest: offset + IntensityEstimator floor.
-// Swinging: IntensityEstimator max. Rest/swing return {message, floor, max_val, floor_dps, max_dps}.
+// Calibration (saved on the Pi in calibration.json). Rest: gyro zero offset + IntensityEstimator floor.
+// Swinging: IntensityEstimator max. Both return {message, floor, max_val, floor_dps, max_dps}.
 const calMsg = document.getElementById("cal-msg"), calS = document.getElementById("cal-s");
 const calRange = document.getElementById("cal-range");
 calS.oninput = () => document.getElementById("cal-s-n").textContent = Number(calS.value).toFixed(1);
@@ -141,7 +140,6 @@ async function runCal(path, doing) {
   controls.forEach(c => c.disabled = false);
 }
 
-document.getElementById("cal-btn").onclick = () => runCal("/api/imu/calibrate", "Calibrating gyro, keep still");
 document.getElementById("cal-rest").onclick = () => runCal("/api/imu/calibrate-rest", "Measuring rest, keep the swing still");
 document.getElementById("cal-swing").onclick = () => runCal("/api/imu/calibrate-swing", "Measuring swinging, swing hard");
 api("/api/imu/range").then(renderRange).catch(() => {});
