@@ -14,8 +14,9 @@ it's reconnected on the next start too.
 """
 
 # TODO: master_cap (front and backend), calibration (front and backend), 
-# gain sliders for individual layers, upload for audio files, audio selector.
+# gain sliders for individual layers.
 # Other big TODO: multispeaker connection, visitor-facing UI (?) and presets for layers/volume
+# Availability time of day
 
 
 import subprocess
@@ -42,7 +43,6 @@ from swing_sim.imu_hw import MPU6050Reader
 from swing_sim.speaker import SpeakerManager
 from swing_sim.audio import AudioEngine, AudioConfig, AudioStatus, load_library_file
 from swing_sim.control import IntensityEstimator, Controller, EnvelopeConfig, ControlConfig
-# TODO: implement the API calls for these
 from swing_sim.calibration import CalibrationManager, CalibrationResult
 from swing_sim.logging_utils import DataLogger
 from swing_sim.config import AppConfig, project_path

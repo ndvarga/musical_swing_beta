@@ -15,6 +15,9 @@
                    background: #222; color: #eee; }
   button:disabled { opacity: .5; }
   .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .cap { display: block; margin-top: 14px; font-size: .95rem; }
+  .cap b { font-variant-numeric: tabular-nums; }
+  .cap input { display: block; width: 100%; margin-top: 6px; }
 
   /* Timeline: one track, x = swing intensity from 0% (still) to 100% (calibrated max). */
   .ruler { position: relative; height: 18px; margin: 18px 0 4px; font-size: .75rem; color: #888;
@@ -61,6 +64,8 @@
 <div class="hint">Up to 3 layers. Each one comes in once the swing passes its start, and fades up to full
 volume by the next layer's start. Drag a layer along the timeline to move it.</div>
 <div class="btns"><button id="layers-toggle">Start layers</button></div>
+<label class="cap">Master volume <b id="cap-n">35%</b>
+  <input id="cap" type="range" min="0" max="100" step="1" value="35"></label>
 <div id="tl-msg" class="msg"></div>
 <div class="ruler"><span>0%</span><span style="left:25%">25%</span><span style="left:50%">50%</span>
   <span style="left:75%">75%</span><span style="left:100%">100% swing</span></div>
@@ -350,5 +355,32 @@ function connect() {
   ws.onclose = () => setTimeout(connect, 1000);
 }
 connect();
+
+// Master volume: ControlConfig.master_cap, 0..1 (shown as 0-100%). The step loop
+// hands it to the AudioEngine every step, so it applies while the layers play.
+//   GET  /api/master_cap -> {master_cap}
+//   POST /api/master_cap {master_cap}  clamped to 0..1 on the Pi; same reply
+const cap = document.getElementById("cap"), capN = document.getElementById("cap-n");
+let capTimer = null;
+
+function showCap(v) { capN.textContent = Math.round(v * 100) + "%"; }
+
+async function sendCap() {
+  try {
+    const j = await api("/api/master_cap", {master_cap: Number(cap.value) / 100});
+    if (document.activeElement !== cap) cap.value = Math.round(j.master_cap * 100);
+    showCap(j.master_cap);
+  } catch (e) { say(tlMsg, "Master volume: " + e.message, "bad"); }
+}
+
+cap.oninput = () => {
+  showCap(Number(cap.value) / 100);
+  clearTimeout(capTimer);  // send while dragging (throttled), so you hear it change
+  capTimer = setTimeout(sendCap, 80);
+};
+cap.onchange = () => { clearTimeout(capTimer); sendCap(); };
+
+api("/api/master_cap").then(j => { cap.value = Math.round(j.master_cap * 100); showCap(j.master_cap); })
+  .catch(e => say(tlMsg, "Master volume: " + e.message, "bad"));
 </script>
 </body></html>
