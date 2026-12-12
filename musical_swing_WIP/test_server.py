@@ -43,11 +43,7 @@ from swing_sim.imu_hw import MPU6050Reader
 from swing_sim.speaker import SpeakerManager
 from swing_sim.audio import AudioEngine, AudioConfig, AudioStatus, load_library_file
 from swing_sim.control import IntensityEstimator, Controller, EnvelopeConfig, ControlConfig
-<<<<<<< HEAD
-from swing_sim.calibration import CalibrationManager, CalibrationResult
-=======
 from swing_sim import precalibration
->>>>>>> 2c1ab1bd3656d672ddedbb3d5167c7792069a22c
 from swing_sim.logging_utils import DataLogger
 from swing_sim.config import AppConfig, project_path
 
@@ -418,6 +414,16 @@ def test_tone():
 
 class CalibrateSettings(BaseModel):
     seconds: float = 2.0
+
+# ---- Intensity range calibration (gyro bias + IntensityEstimator floor / max_val) ----
+# One-shot: each button records the IMU for `seconds`, computes its value
+# (rules and percentiles live in swing_sim/precalibration.py), applies it
+# and saves it to calibration.json. Nothing runs in the control loop;
+# startup loads the saved file (see `cal` near the top of this file).
+CAL_MIN_S, CAL_MAX_S = 4.0, 30.0  # under ~4 s there's too little data for the percentiles
+_range_cal_lock = threading.Lock()  # one calibration at a time
+
+
 
 # button to calibrate the IMU
 @app.post("/api/imu/calibrate")
