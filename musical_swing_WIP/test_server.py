@@ -412,9 +412,6 @@ def test_tone():
     return state
 
 
-class CalibrateSettings(BaseModel):
-    seconds: float = 2.0
-
 # ---- Intensity range calibration (gyro bias + IntensityEstimator floor / max_val) ----
 # One-shot: each button records the IMU for `seconds`, computes its value
 # (rules and percentiles live in swing_sim/precalibration.py), applies it
@@ -424,40 +421,8 @@ CAL_MIN_S, CAL_MAX_S = 4.0, 30.0  # under ~4 s there's too little data for the p
 _range_cal_lock = threading.Lock()  # one calibration at a time
 
 
-
-# button to calibrate the IMU
-@app.post("/api/imu/calibrate")
-def calibrate_imu(s: Optional[CalibrateSettings] = None):
-    """
-    Averages the gyro for `seconds` (sensor still) as the new zero offset.
-    The body is optional: an empty POST calibrates for 2 s.
-    """
-    seconds = min(10.0, max(0.5, (s or CalibrateSettings()).seconds))
-    if not imu.calibrate_bias(seconds):
-        raise HTTPException(503, imu.message)
-    return {"message": imu.message}
-
-
-# ---- Intensity range calibration (IntensityEstimator floor / max_val) ----
-# Same rule as swing_sim/calibration.py: 95th percentile of the raw feature
-# (gyro magnitude, rad/s), so one bump or gust doesn't set the value. Done
-# directly rather than via CalibrationManager, because that only produces a
-# result once BOTH phases have run, and here each button applies on its own.
-CAL_PERCENTILE = 95
-_range_cal_lock = threading.Lock()
-
-
-def _collect_raw_feature(seconds: float) -> np.ndarray:
-    """Raw intensity feature for every new IMU sample over `seconds` (blocks)."""
-    vals, last_t = [], None
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        sample = imu.get_latest()
-        if sample is not None and sample.t != last_t and imu.seconds_since_last_sample() <= STALE_S:
-            vals.append(imu.raw_feature_from(sample))
-            last_t = sample.t
-        time.sleep(0.005)
-    return np.array(vals, dtype=float)
+class CalibrateSettings(BaseModel):
+    seconds: float = CAL_MIN_S
 
 
 def range_state() -> dict:
