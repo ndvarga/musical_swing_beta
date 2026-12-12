@@ -204,6 +204,43 @@ class MPU6050Reader:
             self.message = f"IMU bias calibrated from {self._cal_count} samples"
             return True
 
+    def get_bias(self) -> tuple[float, float, float]:
+        """Current gyro zero offset per axis (rad/s), e.g. to save it."""
+        with self._lock:
+            return tuple(float(b) for b in self._bias)
+
+    def set_bias(self, xyz) -> None:
+        """
+        Sets the gyro zero offset directly (rad/s per axis), e.g. from a
+        saved calibration instead of measuring it with calibrate_bias().
+        Applies from the next get_latest(). Raises ValueError unless it's
+        3 finite numbers, since a bad bias would corrupt every reading.
+        """
+        bias = np.asarray(xyz, dtype=float).copy()
+        if bias.shape != (3,) or not np.all(np.isfinite(bias)):
+            raise ValueError(f"bias must be 3 finite numbers, got {xyz!r}")
+        with self._lock:
+            self._bias = bias
+
+    def collect_features(self, seconds: float, stale_s: float = 0.5) -> np.ndarray:
+        """
+        Blocks for `seconds`, returning raw_feature_from() of every new
+        sample in that window (for calibration). Samples older than
+        `stale_s` (sensor lost) are skipped, so a missing sensor gives an
+        empty array rather than repeats of the last reading.
+        """
+        vals = []
+        last_t = None
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            sample = self.get_latest()
+            if (sample is not None and sample.t != last_t
+                    and self.seconds_since_last_sample() <= stale_s):
+                vals.append(self.raw_feature_from(sample))
+                last_t = sample.t
+            time.sleep(0.005)  # faster than any sample rate we use; just avoids a busy loop
+        return np.array(vals, dtype=float)
+
     # ---------------------------
     # Reader thread
     # ---------------------------

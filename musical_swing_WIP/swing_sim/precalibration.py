@@ -19,6 +19,12 @@ Typical use (e.g. from test_server.py):
     apply(cal, imu, estimator); save(cal)
 
 Units: everything is rad/s, the same units as raw_feature_from().
+
+Split of responsibilities: reading the sensor (collect_features) and its
+gyro bias (calibrate_bias / get_bias / set_bias) are MPU6050Reader
+methods in imu_hw.py. This module holds what isn't about the sensor
+itself: the percentile rules, the floor/max checks, applying the result
+to the IntensityEstimator, and the calibration.json file.
 """
 
 from __future__ import annotations
@@ -52,9 +58,6 @@ FLOOR_PERCENTILE = 99
 # raise it if gentle swings already hit 1.0.
 MAX_PERCENTILE = 65
 
-# A sample older than this counts as "sensor lost" (same as test_server.py).
-STALE_S = 0.5
-
 CAL_FILE = project_path("calibration.json")
 
 
@@ -69,29 +72,6 @@ class SavedCalibration:
     max_val: float = EnvelopeConfig.max_val    # rad/s, hard-swing level (1 on the x_norm scale)
     bias: Tuple[float, float, float] = (0.0, 0.0, 0.0)  # gyro zero offset per axis, rad/s
     calibrated_at: Optional[str] = None        # local time of the last change, for display
-
-
-# ---------------------------
-# Reading the sensor
-# ---------------------------
-
-def collect_raw_feature(imu: "MPU6050Reader", seconds: float) -> np.ndarray:
-    """
-    Blocks for `seconds`, returning the raw intensity feature of every
-    new IMU sample in that window. Stale samples (sensor lost) are
-    skipped, so a missing sensor gives an empty array.
-    """
-    vals = []
-    last_t = None
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        sample = imu.get_latest()
-        if (sample is not None and sample.t != last_t
-                and imu.seconds_since_last_sample() <= STALE_S):
-            vals.append(imu.raw_feature_from(sample))
-            last_t = sample.t
-        time.sleep(0.005)  # faster than any sample rate we use; just avoids a busy loop
-    return np.array(vals, dtype=float)
 
 
 # ---------------------------
@@ -135,21 +115,21 @@ def calibrate_rest(imu: "MPU6050Reader", seconds: float,
     ValueError on failure, with the IMU's bias put back as it was, so a
     failed calibration changes nothing.
     """
-    old_bias = _get_bias(imu)
+    old_bias = imu.get_bias()
     try:
         if not imu.calibrate_bias(seconds / 2):
             raise ValueError(imu.message)
-        floor = floor_from(collect_raw_feature(imu, seconds / 2))
+        floor = floor_from(imu.collect_features(seconds / 2))
         if floor >= current.max_val:
             raise ValueError(
                 f"rest reading ({np.degrees(floor):.1f} °/s) is not below the current max "
                 f"({np.degrees(current.max_val):.1f} °/s); keep the swing still, "
                 "or recalibrate swinging afterwards")
     except ValueError:
-        _set_bias(imu, old_bias)
+        imu.set_bias(old_bias)
         imu.message = "IMU bias restored (rest calibration failed)"
         raise
-    return replace(current, floor=floor, bias=_get_bias(imu), calibrated_at=_now())
+    return replace(current, floor=floor, bias=imu.get_bias(), calibrated_at=_now())
 
 
 def calibrate_swing(imu: "MPU6050Reader", seconds: float,
@@ -158,7 +138,7 @@ def calibrate_swing(imu: "MPU6050Reader", seconds: float,
     Someone swinging hard for `seconds`. Returns a new SavedCalibration
     with max_val set (floor and bias kept). Raises ValueError on failure.
     """
-    max_val = max_from(collect_raw_feature(imu, seconds), current.floor)
+    max_val = max_from(imu.collect_features(seconds), current.floor)
     return replace(current, max_val=max_val, calibrated_at=_now())
 
 
@@ -168,7 +148,7 @@ def calibrate_swing(imu: "MPU6050Reader", seconds: float,
 
 def apply(cal: SavedCalibration, imu: "MPU6050Reader", estimator: "IntensityEstimator") -> None:
     """Puts a calibration into effect: gyro bias on the IMU, floor/max on the estimator."""
-    _set_bias(imu, cal.bias)
+    imu.set_bias(cal.bias)
     estimator.update_floor_max(cal.floor, cal.max_val)
 
 
@@ -213,23 +193,6 @@ def load(path: Path = CAL_FILE) -> Optional[SavedCalibration]:
             or cal.floor < 0 or cal.floor >= cal.max_val):
         return None
     return cal
-
-
-# ---------------------------
-# Helpers
-# ---------------------------
-# MPU6050Reader has no public way to read or set its bias yet, so these
-# reach into its private fields (under its lock, as its own methods do).
-# TODO: move into MPU6050Reader as get_bias()/set_bias() methods.
-
-def _get_bias(imu: "MPU6050Reader") -> Tuple[float, float, float]:
-    with imu._lock:
-        return tuple(float(b) for b in imu._bias)
-
-
-def _set_bias(imu: "MPU6050Reader", xyz) -> None:
-    with imu._lock:
-        imu._bias = np.asarray(xyz, dtype=float)
 
 
 def _now() -> str:
